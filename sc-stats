@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+"""sc-stats: an overly fancy look at what sccache has been up to.
+
+Reads the sccache and cargo-target-gc journals and draws the last 12 hours in
+24-bit colour.
+
+  sc-stats              the report
+  sc-stats --anim       animated intro, then the report
+  sc-stats --watch      keep animating and refresh from the log (q to quit)
+  sc-stats --hours 48   a longer window
+  sc-stats --plain      the same numbers as text tables (default when piped)
+"""
+import argparse
+import json
+import math
+import os
+import re
+import select
+import shutil
+import statistics
+import subprocess
+import sys
+import termios
+import time
+import tty
+from collections import defaultdict
+from datetime import datetime, timedelta
+
+# ---------------------------------------------------------------- palette
+
+def rgb(h):
+    return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
+
+
+SURFACE, INK, INK2 = rgb("#191919"), rgb("#efefef"), rgb("#9c9c9c")
+GRID, AXIS, NEUTRAL = rgb("#303030"), rgb("#474747"), rgb("#6b6b6b")
+HIT, MISS = rgb("#338ced"), rgb("#e76624")  # blue: from cache, orange: compiled
+TARGETS, CACHE = rgb("#00a888"), rgb("#d28e05")
+RAMP = [rgb(c) for c in ("#0f4a96", "#1b64be", "#338ced", "#6aabf1", "#9dc8f7", "#cce3fd")]
+
+
+def mix(a, b, t):
+    t = 0.0 if t < 0 else 1.0 if t > 1 else t
+    return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t)
+
+
+def ramp(t):
+    t = min(max(t, 0.0), 1.0) * (len(RAMP) - 1)
+    i = min(int(t), len(RAMP) - 2)
+    return mix(RAMP[i], RAMP[i + 1], t - i)
+
+
+def smooth(t):
+    t = min(max(t, 0.0), 1.0)
+    return t * t * (3 - 2 * t)
+
+
+# ---------------------------------------------------------------- data
+
+EVENT = re.compile(
+    r"^\[(\S+) \w+ +sccache::compiler::compiler\] \[(.*?)\]: "
+    r"(?:Cache (hit|miss|none|recache) in|(Compiled) in) ([\d.]+) s(.*)$"
+)
+GC = re.compile(r"^(\d+\.\d+) .*?: total ([\d.]+)G of ([\d.]+)G \((\d+) profile dirs, sccache ([\d.]+)G\)")
+OBJ_HASH = re.compile(r"^[0-9a-f]{12,}-")
+HISTORY = 7 * 86400  # how far back to look for what a crate costs to compile
+
+
+def journal(unit, since, fmt):
+    cmd = ["journalctl", "--user", "-u", unit, "--since", f"@{int(since)}", "-o", fmt, "--no-pager", "-q"]
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    if r.returncode:
+        sys.exit(f"sc-stats: journalctl failed: {r.stderr.strip()}")
+    return r.stdout.splitlines()
+
+
+class Data:
+    def __init__(self, args):
+        self.now = time.time()
+        self.start = self.now - args.hours * 3600
+        self.hours = args.hours
+        self.hits, self.misses, self.compiles = [], [], []
+        costs, first = defaultdict(list), None
+
+        for line in journal(args.unit, min(self.start, self.now - HISTORY), "cat"):
+            m = EVENT.match(line)
+            if not m:
+                continue
+            ts = datetime.fromisoformat(m[1].replace("Z", "+00:00")).timestamp()
+            name, secs = OBJ_HASH.sub("", m[2]), float(m[5])
+            first = ts if first is None else first
+            if m[4]:
+                costs[name].append(secs)
+            if ts < self.start:
+                continue
+            if m[4]:
+                self.compiles.append((ts, name, secs, "failed" in m[6]))
+            else:
+                (self.hits if m[3] == "hit" else self.misses).append((ts, name, secs))
+        self.first = first
+
+        # A hit saves roughly what the same crate last cost to compile.
+        self.saved, self.spent = defaultdict(lambda: [0, 0.0]), defaultdict(lambda: [0, 0.0])
+        self.unknown = 0
+        for _, name, secs in self.hits:
+            if name in costs:
+                self.saved[name][0] += 1
+                self.saved[name][1] += max(0.0, statistics.median(costs[name]) - secs)
+            else:
+                self.unknown += 1
+        for _, name, secs, _ in self.compiles:
+            self.spent[name][0] += 1
+            self.spent[name][1] += secs
+        self.lookups = len(self.hits) + len(self.misses)
+        self.rate = len(self.hits) / self.lookups if self.lookups else 0.0
+        self.t_saved = sum(v[1] for v in self.saved.values())
+        self.t_spent = sum(v[1] for v in self.spent.values())
+
+        self.disk = []
+        for line in journal("cargo-target-gc", self.start, "short-unix"):
+            m = GC.match(line)
+            if m:
+                self.disk.append((float(m[1]), float(m[2]), float(m[3]), int(m[4]), float(m[5])))
+
+        self.uncacheable = {}
+        if args.unit == "sccache":  # live counters: the log does not carry these
+            try:
+                r = subprocess.run(["sccache", "--show-stats", "--stats-format", "json"],
+                                   capture_output=True, text=True, timeout=5)
+                self.uncacheable = json.loads(r.stdout)["stats"]["not_cached"]
+            except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+                pass
+
+    def top(self, table, n):
+        return sorted(((k, *v) for k, v in table.items() if v[1] > 0), key=lambda r: -r[2])[:n]
+
+    def buckets(self, width):
+        """Hits and misses per time slot, with the slot length a round number."""
+        for mins in (1, 2, 5, 10, 15, 20, 30, 60, 120, 240, 360, 720, 1440):
+            step = mins * 60
+            t0 = math.floor(self.start / step) * step
+            n = math.ceil((self.now - t0) / step)
+            if n <= width:
+                break
+        hits, misses = [0] * n, [0] * n
+        for src, dst in ((self.hits, hits), (self.misses, misses)):
+            for ts, *_ in src:
+                dst[min(max(int((ts - t0) / step), 0), n - 1)] += 1
+        return t0, step, mins, hits, misses
+
+
+def dur(s):
+    if s < 0.001:
+        return "<1 ms"
+    if s < 1:
+        return f"{s * 1000:.0f} ms"
+    if s < 60:
+        return f"{s:.1f} s"
+    if s < 3600:
+        return f"{int(s // 60)}m {int(s % 60):02d}s"
+    return f"{int(s // 3600)}h {int(s % 3600 // 60):02d}m"
+
+
+def median(rows):
+    return dur(statistics.median(r[2] for r in rows)) if rows else "-"
+
+
+def coverage(d):
+    if d.first is None or d.first <= d.start + 60:
+        return ""
+    return f"first log entry {datetime.fromtimestamp(d.first):%a %H:%M}"
+
+
+def uncacheable_note(d):
+    if not d.uncacheable:
+        return ""
+    top = sorted(d.uncacheable.items(), key=lambda kv: -kv[1])
+    names = ", ".join(f"{k.replace('crate-type (', '').rstrip(')')} {v}" for k, v in top[:3])
+    return f"Never cached since the server started: {sum(d.uncacheable.values())} ({names})"
+
+
+# ---------------------------------------------------------------- canvas
+
+class Canvas:
+    """Two square-ish pixels per character cell, plus text on top."""
+
+    def __init__(self, w, rows):
+        self.w, self.rows = w, rows
+        self.px = [[SURFACE] * w for _ in range(rows * 2)]
+        self.tx = {}
+
+    def dot(self, x, y, c, a=1.0):
+        if 0 <= x < self.w and 0 <= y < self.rows * 2 and a > 0:
+            self.px[y][x] = c if a >= 1 else mix(self.px[y][x], c, a)
+
+    def vspan(self, x, y0, y1, c, a=1.0):
+        """Anti-aliased vertical span from y0 to y1."""
+        for y in range(math.floor(y0), math.ceil(y1)):
+            self.dot(x, y, c, a * (min(y + 1, y1) - max(y, y0)))
+
+    def hbar(self, x, y, length, c):
+        for i in range(math.ceil(length)):
+            self.dot(x + i, y, c, min(1.0, length - i))
+
+    def text(self, x, row, s, c=INK, bold=False):
+        for i, ch in enumerate(s):
+            if 0 <= x + i < self.w and 0 <= row < self.rows:
+                self.tx[(x + i, row)] = (ch, c, bold)
+
+    def rtext(self, x, row, s, c=INK, bold=False):
+        self.text(x - len(s), row, s, c, bold)
+
+    def render(self):
+        out = []
+        for row in range(self.rows):
+            top, bot, state = self.px[row * 2], self.px[row * 2 + 1], None
+            for x in range(self.w):
+                a, b = top[x], bot[x]
+                t = self.tx.get((x, row))
+                if t:
+                    ch, fg, bold = t
+                    bg = mix(a, b, 0.5) if a is not b else a
+                else:
+                    ch, fg, bg, bold = ("▀", a, b, False) if a != b else (" ", INK, a, False)
+                key = (*map(int, fg), *map(int, bg), bold)
+                if key != state:
+                    out.append("\x1b[%d;38;2;%d;%d;%d;48;2;%d;%d;%dm" % (22 - 21 * bold, *key[:6]))
+                    state = key
+                out.append(ch)
+            out.append("\x1b[0m\x1b[K\n")
+        return "".join(out)
+
+
+FONT = {
+    "S": ("01111", "10000", "10000", "01110", "00001", "00001", "11110"),
+    "C": ("01111", "10000", "10000", "10000", "10000", "10000", "01111"),
+    "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "H": ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "E": ("11111", "10000", "10000", "11110", "10000", "10000", "11111"),
+}
+
+
+# ---------------------------------------------------------------- sections
+# Each draws at row `r` and takes g (0..1, how far bars have grown) and t (seconds).
+
+def banner(cv, r, d, g, t):
+    x = 2
+    for ch in "SCCACHE":
+        for y, bits in enumerate(FONT[ch]):
+            for i, bit in enumerate(bits):
+                if bit == "1":
+                    for k in range(2 if cv.w >= 110 else 1):
+                        px = x + i * (2 if cv.w >= 110 else 1) + k
+                        wave = 0.5 + 0.5 * math.sin(px * 0.11 - y * 0.35 - t * 3.0)
+                        cv.dot(px, r * 2 + 1 + y, ramp(0.25 + 0.75 * wave))
+        x += 12 if cv.w >= 110 else 6
+    right = cv.w - 2
+    span = f"{datetime.fromtimestamp(d.start):%a %H:%M} to {datetime.fromtimestamp(d.now):%a %H:%M}"
+    cv.rtext(right, r + 1, f"last {d.hours:g} hours", INK, True)
+    cv.rtext(right, r + 2, span, INK2)
+    cv.rtext(right, r + 3, coverage(d), INK2)
+
+
+def tiles(cv, r, d, g, t):
+    wide = cv.w >= 100
+    cells = [
+        (f"{d.rate * g * 100:.1f}%" if d.lookups else "-", "hit rate"),
+        ("~" + dur(d.t_saved * g) if d.t_saved else "-", "compile time saved" if wide else "time saved"),
+        (dur(d.t_spent * g) if d.t_spent else "-", "spent compiling"),
+        (f"{median(d.hits)} vs {median(d.compiles)}", "median hit vs compile" if wide else "median hit/build"),
+    ]
+    w = (cv.w - 4) // 4
+    for i, (big, small) in enumerate(cells):
+        x = 2 + i * w
+        for y in range(4):
+            cv.dot(x, r * 2 + y, HIT)
+        cv.text(x + 2, r, big, INK, True)
+        cv.text(x + 2, r + 1, small, INK2)
+
+
+def flow(cv, r, d, g, t):
+    cv.text(2, r, "How it works", INK, True)
+    cv.text(16, r, "ribbon width = number of lookups", INK2)
+    top, height, full = (r + 1) * 2 + 1, 22, 14.0
+    x0, x1, x2 = 12, int(cv.w * 0.40), cv.w - 32
+    hh = full * d.rate
+    mh = full - hh
+    if hh and mh:  # keep a sliver visible for the smaller side
+        hh = min(max(hh, 0.8), full - 0.8)
+        mh = full - hh
+    mid = top + (height - full) / 2
+    hit0, miss0 = top, top + height - mh
+
+    def edge(x, a, b):
+        return a + (b - a) * smooth((x - x1 - 2) / (x2 - x1 - 2))
+
+    reach = x0 + (x2 - x0) * g
+    for x in range(x0, min(x2, int(reach) + 1)):
+        if x < x1 + 2:
+            cv.vspan(x, mid, mid + full, mix(GRID, NEUTRAL, (x - x0) / (x1 - x0)))
+            continue
+        if not d.lookups:
+            break
+        k = smooth((x - x1 - 2) / 14)
+        for size, y0, y1, c in ((hh, mid, hit0, HIT), (mh, mid + hh, miss0, MISS)):
+            if size:
+                y = edge(x, y0, y1)
+                cv.vspan(x, y, y + size, mix(NEUTRAL, c, k), 0.85)
+
+    # Particles: spread over the lookups, so their split matches the real ratio.
+    count = 46 if d.lookups else 0
+    for i in range(count):
+        p = (i * 0.618034 + t * 0.35) % 1.0
+        lane = (math.sin(i * 12.9898 + 1) * 43758.5453 % 1.0) * full
+        x = int(x0 + (x2 - x0) * p)
+        if x > reach:
+            continue
+        if x < x1 + 2:
+            y = mid + lane
+        elif lane < hh:
+            y = edge(x, mid, hit0) + lane
+        else:
+            y = edge(x, mid + hh, miss0) + lane - hh
+        for tail in range(4):
+            if x - tail >= x0:
+                cv.dot(x - tail, int(y), INK, 0.75 - tail * 0.18)
+
+    for y in range(int(mid) - 1, int(mid + full) + 1):  # the sccache node
+        for x in (x1, x1 + 1):
+            cv.dot(x, y, INK)
+    if g >= 1 and d.lookups:
+        for size, y0, c in ((hh, hit0, HIT), (mh, miss0, MISS)):
+            for y in range(int(y0), math.ceil(y0 + size)):
+                cv.dot(x2, y, c)
+        if hh and mh:  # compiled output goes back up into the cache
+            for y in range(int(hit0 + hh) + 1, int(miss0) - 1):
+                on = (y + int(t * 8)) % 3
+                cv.dot(x2, y, mix(HIT, MISS, (y - hit0 - hh) / max(1.0, miss0 - hit0 - hh)), 1 if on else 0.15)
+
+    row = int(mid + full / 2) // 2
+    cv.text(2, row - 1, "cargo", INK, True)
+    cv.text(2, row, f"{d.lookups:,}", INK)
+    cv.text(2, row + 1, "lookups", INK2)
+    cv.text(x1 - 3, int(mid) // 2 - 1, "sccache", INK, True)
+    lx = x2 + 3
+    hrow = max(r + 1, int(hit0 + hh / 2) // 2 - 1)
+    mrow = min(r + 10, max(hrow + 5, int(miss0 + mh / 2) // 2 - 1))
+    cv.text(lx, hrow, f"{len(d.hits):,} hits", INK, True)
+    cv.text(lx, hrow + 1, "copied out of the cache", INK2)
+    cv.text(lx, mrow, f"{len(d.misses):,} misses", INK, True)
+    cv.text(lx, mrow + 1, "compiled, then stored", INK2)
+    if mrow - hrow > 5 and hh and mh:
+        cv.text(lx, (hrow + mrow) // 2 + 1, "^ hits next time", INK2)
+
+
+def nice_max(v):
+    if v <= 5:
+        return 5
+    base = 10 ** math.floor(math.log10(v))
+    return next(int(m * base) for m in (1, 1.5, 2, 3, 4, 5, 6, 8, 10) if m * base >= v)
+
+
+def legend(cv, x, row, items):
+    for name, c in reversed(items):
+        x -= len(name)
+        cv.text(x, row, name, INK2)
+        x -= 2
+        cv.text(x, row, "■", c)
+        x -= 2
+
+
+def timeline(cv, r, d, g, t):
+    left, plot, rows = 8, cv.w - 10, 7
+    t0, step, mins, hits, misses = d.buckets(plot)
+    n = len(hits)
+    cw = plot / n
+    ymax = nice_max(max(h + m for h, m in zip(hits, misses)))
+    label = f"{mins} min" if mins < 60 else f"{mins // 60} h"
+    cv.text(2, r, "Lookups over time", INK, True)
+    cv.text(21, r, f"per {label}", INK2)
+    legend(cv, cv.w - 2, r, [("hits", HIT), ("misses", MISS)])
+    y0, h = (r + 1) * 2, rows * 2
+    for frac in (0, 0.5):
+        for x in range(left, left + plot):
+            cv.dot(x, y0 + int(h * frac), mix(SURFACE, GRID, 0.6))
+    cv.rtext(left - 1, r + 1, f"{ymax:,}", INK2)
+    cv.rtext(left - 1, r + rows, "0", INK2)
+    for i in range(n):
+        x, end = left + int(i * cw), left + int((i + 1) * cw)
+        nodata = d.first is None or t0 + (i + 1) * step <= d.first
+        for k in range(end - x - (1 if cw >= 3 else 0)):
+            if nodata:  # "not logged" must not look like "nothing happened"
+                for y in range(h):
+                    if (x + k + y) % 4 == 0:
+                        cv.dot(x + k, y0 + y, GRID)
+                continue
+            total = hits[i] + misses[i]
+            if not total:
+                continue
+            scale = h / ymax * smooth(g * 1.6 - 0.6 * i / n)
+            hp, mp = hits[i] * scale, misses[i] * scale
+            base = y0 + h
+            if hits[i]:
+                cv.vspan(x + k, base - max(hp, min(1, scale * 99)), base, HIT)
+            if misses[i]:
+                cv.vspan(x + k, base - hp - max(mp, min(1, scale * 99)), base - hp, MISS)
+    if d.first is None or d.first > d.start + step * 14 / cw:
+        cv.text(left + 1, r + 1 + rows // 2, " not logged ", INK2)
+    axis = r + rows + 1
+    every = next(e for e in (1, 2, 3, 4, 6, 12, 24, 48, 96, 168) if e * 3600 / step * cw >= 9)
+    tick = datetime.fromtimestamp(t0).replace(minute=0, second=0, microsecond=0)
+    while tick.timestamp() < d.now:
+        x = left + int((tick.timestamp() - t0) / step * cw)
+        if tick.hour % min(every, 24) == 0 and x >= left and x + 5 <= cv.w:
+            cv.text(x, axis, f"{tick:%H:%M}" if d.hours <= 48 else f"{tick:%a %d}", INK2)
+        tick += timedelta(hours=1)
+
+
+def speed(cv, r, d, g, t):
+    cv.text(2, r, "How long each one took", INK, True)
+    cv.text(26, r, "brighter = more of them, log scale", INK2)
+    left, plot = 12, cv.w - 24
+    lo, decades = -3, 5
+    for k, (name, rows, c) in enumerate((("hit", d.hits, HIT), ("compile", d.compiles, MISS))):
+        row = r + 1 + k
+        dens = [0.0] * plot
+        counts = defaultdict(int)
+        for e in rows:
+            pos = (math.log10(max(e[2], 0.001)) - lo) / decades
+            counts[min(int(pos * plot), plot - 1)] += 1
+        for i, cnt in counts.items():
+            for j in range(-4, 5):
+                if 0 <= i + j < plot:
+                    dens[i + j] += cnt * math.exp(-j * j / 5)
+        peak = max(dens) or 1
+        for x in range(int(plot * g)):
+            a = math.sqrt(dens[x] / peak)
+            col = mix(mix(SURFACE, GRID, 0.6), c, a)
+            cv.dot(left + x, row * 2 + 1, col)
+        cv.text(2, row, name, INK2)
+        cv.text(left + plot + 1, row, median(rows), INK)
+    for i, s in enumerate(("1 ms", "10 ms", "100 ms", "1 s", "10 s", "100 s")):
+        x = left + plot * i // decades
+        cv.text(x if i == 0 else x - len(s) // 2, r + 3, s, INK2)
+    cv.text(left + plot + 1, r, "median", INK2)
+
+
+def crates(cv, r, d, g, t):
+    half = (cv.w - 6) // 2
+    panels = ((2, "Biggest savings", d.saved, HIT), (4 + half, "Most time compiling", d.spent, MISS))
+    for x, title, table, c in panels:
+        cv.text(x, r, title, INK, True)
+        rows = d.top(table, 7)
+        if not rows:
+            cv.text(x, r + 1, "nothing yet", INK2)
+        name_w = 20 if half >= 50 else 14
+        bar_w = half - name_w - 15
+        for i, (name, n, secs) in enumerate(rows):
+            row = r + 1 + i
+            cv.text(x, row, name if len(name) <= name_w else name[:name_w - 1] + "…", INK)
+            cv.hbar(x + name_w + 1, row * 2 + 1, max(0.3, bar_w * secs / rows[0][2]) * g, c)
+            cv.rtext(x + half - 6, row, dur(secs), INK)
+            cv.rtext(x + half - 1, row, f"×{n}", INK2)
+
+
+def disk(cv, r, d, g, t):
+    cv.text(2, r, "Disk", INK, True)
+    if not d.disk:
+        cv.text(8, r, "no cargo-target-gc runs in this window", INK2)
+        return
+    _, total, cap, dirs, cache = d.disk[-1]
+    first = d.disk[0][1]
+    change = f", {total - first:+.1f}G" + (" in this window" if cv.w >= 100 else "") if len(d.disk) > 1 else ""
+    cv.text(8, r, f"{total:.1f}G of {cap:.0f}G cap, {dirs} build dirs{change}", INK2)
+    legend(cv, cv.w - 2, r, [("target dirs", TARGETS), ("sccache", CACHE)])
+    w = cv.w - 4
+    a, b = max(0.5, (total - cache) / cap * w), max(0.5, cache / cap * w)
+    for y in (0, 1):
+        py = (r + 1) * 2 + y
+        for x in range(w):
+            cv.dot(2 + x, py, GRID)
+        cv.hbar(2, py, a * g, TARGETS)
+        cv.hbar(2 + math.ceil(a) + 1, py, b * g, CACHE)
+
+
+def footer(cv, r, d, g, t):
+    cv.text(2, r, uncacheable_note(d)[:cv.w - 4], INK2)
+    note = "Time saved = what the same crates cost to compile, not wall-clock."
+    if d.unknown:
+        note += f" {d.unknown} hits of unknown cost left out."
+    cv.text(2, r + 1, note[:cv.w - 4], INK2)
+
+
+SECTIONS = [(banner, 5), (tiles, 3), (flow, 13), (timeline, 10), (speed, 5), (crates, 9), (disk, 3), (footer, 2)]
+
+
+def frame(d, width, sections, g, t):
+    cv = Canvas(width, sum(h for _, h in sections) + 1)
+    r = 0
+    for fn, h in sections:
+        fn(cv, r, d, g, t)
+        r += h
+    return cv.render()
+
+
+# ---------------------------------------------------------------- output
+
+def plain(d):
+    print(f"sccache, last {d.hours:g} hours  {coverage(d)}".rstrip())
+    print(f"  lookups          {d.lookups}")
+    print(f"  hits             {len(d.hits)} ({d.rate * 100:.1f}%)")
+    print(f"  misses           {len(d.misses)}")
+    print(f"  time saved       ~{dur(d.t_saved)} ({d.unknown} hits of unknown cost left out)")
+    print(f"  spent compiling  {dur(d.t_spent)} ({sum(c[3] for c in d.compiles)} failed)")
+    print(f"  median           hit {median(d.hits)}, compile {median(d.compiles)}")
+    t0, step, mins, hits, misses = d.buckets(48)
+    print(f"\nper {mins} min         hits  misses")
+    for i, (h, m) in enumerate(zip(hits, misses)):
+        if h or m:
+            print(f"  {datetime.fromtimestamp(t0 + i * step):%a %H:%M}   {h:8} {m:7}")
+    for title, table in (("biggest savings", d.saved), ("most time compiling", d.spent)):
+        print(f"\n{title}")
+        for name, n, secs in d.top(table, 10):
+            print(f"  {name:32} {dur(secs):>9}  x{n}")
+    if d.disk:
+        _, total, cap, dirs, cache = d.disk[-1]
+        print(f"\ndisk  {total}G of {cap:.0f}G ({dirs} build dirs, sccache {cache}G)")
+    if d.uncacheable:
+        print(uncacheable_note(d))
+
+
+def fit(sections, rows):
+    out, used = [], 1
+    for s in sections:
+        if used + s[1] > rows:
+            break
+        out.append(s)
+        used += s[1]
+    return out
+
+
+def intro(d, width):
+    """Animate in place, if the whole report fits on the screen."""
+    height = sum(h for _, h in SECTIONS) + 1
+    if shutil.get_terminal_size().lines <= height:
+        sys.stdout.write(frame(d, width, SECTIONS, 1, 0))
+        return
+    start = time.time()
+    sys.stdout.write("\x1b[?25l")
+    try:
+        while True:
+            t = time.time() - start
+            done = t >= 2.5
+            sys.stdout.write("\x1b[?2026h" + frame(d, width, SECTIONS, smooth(t / 1.6), t) + "\x1b[?2026l")
+            sys.stdout.flush()
+            if done:
+                break
+            time.sleep(max(0.0, 0.04 - (time.time() - start - t)))
+            sys.stdout.write(f"\x1b[{height}A")
+    finally:
+        sys.stdout.write("\x1b[0m\x1b[?25h")
+
+
+def watch(args, d):
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    start = loaded = time.time()
+    sys.stdout.write("\x1b[?1049h\x1b[?25l")
+    try:
+        tty.setcbreak(fd)
+        size = None
+        while True:
+            t = time.time() - start
+            if time.time() - loaded > 5:
+                d, loaded = Data(args), time.time()
+            term = shutil.get_terminal_size()
+            clear = "\x1b[2J" if term != size else ""
+            size = term
+            body = frame(d, pick_width(term.columns), fit(SECTIONS, term.lines), smooth(t / 1.6), t)
+            sys.stdout.write("\x1b[?2026h" + clear + "\x1b[H" + body.rstrip("\n") + "\x1b[?2026l")
+            sys.stdout.flush()
+            wait = max(0.0, 0.05 - (time.time() - start - t))
+            if select.select([fd], [], [], wait)[0] and os.read(fd, 1) in (b"q", b"\x1b", b""):
+                break
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        sys.stdout.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+
+
+def pick_width(cols):
+    return min(max(cols, 80), 130)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--hours", type=float, default=12)
+    ap.add_argument("--watch", action="store_true", help="keep animating, reload every 5 seconds")
+    ap.add_argument("--plain", action="store_true", help="text tables, no colour")
+    ap.add_argument("--color", action="store_true", help="draw graphics even when piped")
+    ap.add_argument("--anim", action=argparse.BooleanOptionalAction, default=False,
+                    help="play the intro animation (default: off)")
+    ap.add_argument("--width", type=int, help="columns to use (80 or more)")
+    ap.add_argument("--unit", default="sccache", help="systemd user unit to read (default sccache)")
+    args = ap.parse_args()
+    if args.hours <= 0:
+        ap.error("--hours must be positive")
+
+    tty_out = sys.stdout.isatty()
+    d = Data(args)
+    if args.watch and tty_out and sys.stdin.isatty():
+        return watch(args, d)
+    if args.plain or not (tty_out or args.color) or "NO_COLOR" in os.environ:
+        return plain(d)
+    width = max(80, args.width) if args.width else pick_width(shutil.get_terminal_size().columns)
+    if tty_out and args.anim:
+        intro(d, width)
+    else:
+        sys.stdout.write(frame(d, width, SECTIONS, 1, 0))
+    if not d.lookups:
+        print("No lookups logged in this window yet: run a cargo build, then try again.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, BrokenPipeError):
+        sys.exit(130)
